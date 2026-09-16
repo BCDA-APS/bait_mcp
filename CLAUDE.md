@@ -55,17 +55,24 @@ the manual workaround is in `README.md` → "Potential issues".
 ### Tools exposed
 
 `read_device`, `set_device`, `list_devices`, `describe_device`, `list_plans`,
-`describe_plan`, `queue_status`, `add_plan`, `start_queue`, `stop_queue`,
-`run_plan`. All return `{"ok": bool, ...}`.
+`describe_plan`, `load_plans`, `queue_status`, `add_plan`, `start_queue`,
+`stop_queue`, `run_plan`. All return `{"ok": bool, ...}`.
+
+`load_plans(path)` reads a Python file on the bait_mcp host and `script_upload`s it
+with `update_lists=True` (see `qserver_client.py:load_plans`) so newly defined plans
+appear in `list_plans` and can be queued — same injection mechanism as the device
+helpers, same preconditions (env open, idle worker, plan name permitted).
 
 ## Configuration
 
 YAML config (`configs/example.yaml`) deep-merges over `DEFAULT_CONFIG` in
 `config.py`; CLI flags override YAML per process. Active sections:
 
-- `mcp` — FastMCP HTTP `host`/`port`/`path`. `host` defaults to `127.0.0.1`
-  because this endpoint can write devices and run plans and is unauthenticated;
-  set `0.0.0.0` explicitly to expose it.
+- `mcp` — `transport` (`streamable-http` default, or `stdio` for Claude Code / a
+  harness; `--transport` overrides) and FastMCP HTTP `host`/`port`/`path`. `host`
+  defaults to `127.0.0.1` because this endpoint can write devices and run plans and
+  is unauthenticated; set `0.0.0.0` explicitly to expose it. `host`/`port`/`path`
+  are ignored under stdio.
 - `qserver` — `zmq_control_addr` (RE Manager 0MQ, keep in sync with the
   instrument's `qs-config.yml`), `timeout` (seconds to await a task), `user`,
   `user_group` (must permit the device functions + plans).
@@ -75,8 +82,9 @@ YAML config (`configs/example.yaml`) deep-merges over `DEFAULT_CONFIG` in
 
 ```bash
 uv sync
-uv run bait-mcp --config configs/example.yaml        # launch the frontend
-uv run bait-mcp-server --config configs/example.yaml  # frontend only (standalone)
+uv run bait-mcp --config configs/example.yaml        # launch the frontend (HTTP)
+uv run bait-mcp-server --config configs/example.yaml  # frontend only (standalone, HTTP)
+uv run bait-mcp-server --transport stdio --config configs/example.yaml  # stdio (Claude Code / harness)
 ./scripts/kill_bait.sh                                # kill strays
 
 # In the shared conda env (has bluesky-queueserver-api etc.):
