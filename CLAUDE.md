@@ -10,7 +10,10 @@ ophyd devices of its own** — device reads/writes run as permitted functions in
 the queueserver's *live* RE Worker session, and plans go through the queue. The
 whole server is an **MCP frontend + one 0MQ client**.
 
-- **MCP frontend** (`mcp_server.py`): asyncio FastMCP HTTP server. Registers the
+- **MCP frontend** (`mcp_server.py`): asyncio `MCPServer` from MCP SDK 2.x (the
+  HTTP options go to `run()`, not the constructor). SDK 2.x is required: SDK 2
+  clients open with `server/discover`, which an SDK 1.x server rejects with ~90
+  lines of pydantic errors (`tests/test_protocol.py` covers both protocol eras). Registers the
   tools and forwards each to the client via `asyncio.to_thread` (the client is
   synchronous/blocking). Holds no state beyond the client.
 - **Queueserver client** (`qserver_client.py`): thin synchronous wrapper over
@@ -28,40 +31,34 @@ whole server is an **MCP frontend + one 0MQ client**.
   standalone (`bait-mcp-server`).
 - **Diagnostics** (`check.py`, `bait-mcp-check`): checks reachability, environment
   open, group visibility, idle state, and that `read_device`/`set_device` are
-  permitted and injected and `oregistry` exists. Each failure prints its fix. It
-  never moves hardware: it probes `read_device` with a device name that can't exist
-  and `set_device` with no arguments, and both fail inside the helper before any
+  permitted and present in the worker. Each failure prints its fix. It never moves
+  hardware: it probes `read_device` with a device name that can't exist and
+  `set_device` with no arguments, and both fail inside the function before any
   device is touched. Failures are classified by matching tokens in the
-  queueserver's messages, the same approach as `_is_missing_function`.
+  queueserver's messages.
 
 ### Requirements this places on the instrument
 
-bait_mcp injects its `read_device`/`set_device` helpers into the RE Worker
-namespace via `script_upload` (see `qserver_client.py:_DEVICE_IO_SCRIPT` and
-`_ensure_device_functions`), so the instrument's `startup.py` is **not** modified.
-The instrument must still:
+bait_mcp sends **no code** into the worker for device I/O. BITS provides the
+functions: apsbits (newer than 2.0.4) `init_instrument()` defines
+`read_device`/`set_device` (with `@with_registry`) and puts them in `__main__`, the
+same way `make_devices` publishes devices. Every BITS `startup.py` already calls
+`init_instrument("guarneri")`, so the instrument's `startup.py` is **not** modified.
+The instrument must:
 
+- run apsbits newer than 2.0.4 (older ones lack the functions; device calls then
+  fail with "not found in the worker namespace", and `bait-mcp-check` says so);
 - **permit** `read_device`/`set_device` in the connecting group's
-  `allowed_functions` (`user_group_permissions.yaml`) — the queueserver enforces
-  this regardless of how a function was defined (verified: an unpermitted but
-  injected function is refused); and
-- expose an `oregistry` in the worker namespace (the injected helpers use
-  `oregistry[name]`); and
+  `allowed_functions` (`user_group_permissions.yaml`). The current BITS template
+  already lists them for `primary`; and
 - keep `use_ipython_kernel: true` in `qs-config.yml` (the BITS template default).
-  BITS `make_devices` puts devices in `__main__`, which the queueserver only sees
-  under the IPython kernel. Without it, `list_devices` is empty. This was observed
-  live with the apsbits demo instrument.
+  BITS puts devices *and* the device functions in `__main__`, which the queueserver
+  only sees under the IPython kernel. Without it, `list_devices` is empty and the
+  functions are missing. This was observed live with the apsbits demo instrument.
 
 Device I/O also requires the queueserver **environment to be open**. bait_mcp does
 not manage the queueserver lifecycle; if the env is closed, the call fails and the
 error surfaces in `{"ok": false}`. See `README.md` → "What a BITS repo must provide."
-
-Injection is lazy (first device call) and re-injected automatically if the
-environment restarts — detected by `_is_missing_function`, which matches stable
-tokens in the queueserver's missing-function error (function name + a "not
-available" phrase), not one exact phrase, so a reworded message still self-heals. A
-cold first device call that lands mid-plan can fail to inject (the worker is busy);
-the manual workaround is in `README.md` → "Potential issues".
 
 ### Tools exposed
 
@@ -71,8 +68,8 @@ the manual workaround is in `README.md` → "Potential issues".
 
 `load_plans(path)` reads a Python file on the bait_mcp host and `script_upload`s it
 with `update_lists=True` (see `qserver_client.py:load_plans`) so newly defined plans
-appear in `list_plans` and can be queued — same injection mechanism as the device
-helpers, same preconditions (env open, idle worker, plan name permitted).
+appear in `list_plans` and can be queued. It needs the env open, an idle worker,
+and the plan name permitted. This is the only code bait_mcp ever uploads.
 
 ## Configuration
 
@@ -86,7 +83,7 @@ from a git tag with pip into the instrument's conda env (README → "Install").
 Active sections:
 
 - `mcp` — `transport` (`streamable-http` default, or `stdio` for Claude Code / a
-  harness; `--transport` overrides) and FastMCP HTTP `host`/`port`/`path`. `host`
+  harness; `--transport` overrides) and the HTTP `host`/`port`/`path`. `host`
   defaults to `127.0.0.1` because this endpoint can write devices and run plans and
   is unauthenticated; set `0.0.0.0` explicitly to expose it. `host`/`port`/`path`
   are ignored under stdio.

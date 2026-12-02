@@ -1,5 +1,9 @@
 # bait_mcp configuration. Values here deep-merge over DEFAULT_CONFIG in
 # src/bait_mcp/config.py; CLI flags override YAML per process.
+#
+# Optional: --zmq-control-addr / --user / --user-group / --transport cover what a
+# site normally sets, so most sites need no file. If you use one, copy this
+# template somewhere OUTSIDE the bait_mcp repo and pass it with --config.
 
 mcp:
   # This endpoint can write devices and run plans and is unauthenticated, so it

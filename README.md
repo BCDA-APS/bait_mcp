@@ -6,25 +6,137 @@ devices of its own**: device reads/writes run in the queueserver's *live* sessio
 and plans go through the queue. The whole server is an **MCP frontend + one 0MQ
 client** — no ophyd, no EPICS, no second device session.
 
-- **Device I/O** runs bait_mcp's injected `read_device`/`set_device` helpers in the
-  RE Worker (`function_execute`; see [How stuff works](#how-stuff-works)). Reads run
-  in the background (safe during a plan); writes run in the foreground, so the
-  RunEngine serializes them — a write during a running plan is refused by the
-  queueserver. That is the safety interlock.
-- **Plans** are listed, enqueued, and run through the queueserver.
+It works with any BITS instrument that meets
+[the instrument contract](#what-a-bits-repo-must-provide-the-instrument-contract),
+and with any MCP harness: Claude Code, EAA, aida, Claude Desktop, VS Code, Codex and
+others ([Connect a harness](#connect-a-harness)).
+
+## What it can do
+
+An agent connected to bait_mcp can:
+
+- **Read and set devices** by their `oregistry` names. Reads work while a plan is
+  running. Writes are refused while a plan is running, because the queueserver's
+  RunEngine serializes them. That refusal is the safety interlock.
+- **Discover** the devices and plans the instrument allows, and each plan's
+  parameters.
+- **Queue and run plans**, start and stop the queue, and watch its status.
+- **Add new plans** at runtime by uploading a Python file, without editing the
+  instrument's `startup.py`.
+
+| Tool | Arguments | What it does | Returns on success |
+|---|---|---|---|
+| `read_device` | `name`; `timeout` (seconds, optional) | Reads every signal of a device. Runs in the background, so it works during a plan. | `value`: `{signal: {value, timestamp}}` |
+| `set_device` | `name`; `value` (number or string); `timeout` (optional) | Sets a device and waits until the move finishes. Refused while a plan is running. | `value`: `{device, value}` |
+| `list_devices` | none | Names of the devices the user group may use. | `devices` |
+| `describe_device` | `name` | The queueserver's description of one device. | `device` |
+| `list_plans` | none | Names of the plans the user group may run. | `plans` |
+| `describe_plan` | `name` | One plan's parameters, as the queueserver reports them. | `plan` |
+| `load_plans` | `path` | Reads a Python file on the bait_mcp machine and uploads it to the worker, so the plans it defines can be queued. Needs an idle worker. | `plans` (refreshed list) |
+| `queue_status` | none | Live RE Manager status: state, running item, queue size, whether the environment is open. | `status` |
+| `add_plan` | `name`; `args` (list); `kwargs` (object) | Adds a plan to the queue without starting it. | `item`, `qsize` |
+| `start_queue` | none | Starts running the queue. | `status` |
+| `stop_queue` | none | Stops the queue after the current item finishes. | `status` |
+| `run_plan` | `name`; `args`; `kwargs` | Runs a plan immediately, bypassing the queue. Returns as soon as the plan starts. | `item` |
+
+Things to know when calling them:
+
+- **Every tool returns `{"ok": true, ...}` or `{"ok": false, "error": "..."}`** and
+  never raises, so a closed environment or an unknown name comes back as an error
+  message, not a crash.
+- **`timeout`** defaults to `qserver.timeout` (600 s).
+- **`run_plan` and `start_queue` report that the plan started, not that it
+  finished.** Poll `queue_status` until `manager_state` is `idle`. A plan that fails
+  after starting is recorded in the queueserver's history, not in this result.
+- **Pass devices to plans by name**, e.g. `args: [["sim_det"]]`. The queueserver
+  turns names into devices for ordinary parameters. Some plans that take devices
+  through `*args`, such as apstools' `nscan`, receive the plain string instead and
+  fail with `KeyError`.
+- **Six tools change the instrument's state:** `set_device`, `run_plan`, `add_plan`,
+  `start_queue`, `stop_queue` and `load_plans`. bait_mcp has no approval step of its
+  own, so set your harness to ask before these (each harness section below shows
+  how).
+
+## How it works with the queueserver
+
+```
+MCP client (aida / Claude Code / EAA)        reads ~/.aida/mcp.json (command + flags)
+        |  stdio (client spawns it)  or  HTTP :8051
+        v
++- instrument conda env (bait_mcp + queueserver, same machine) ------------------------------+
+| bait-mcp-server                                   reads (only files bait_mcp opens):       |
+|   mcp_server.py       MCPServer, 12 tools           * --config site.yaml  (optional)       |
+|         | asyncio.to_thread                         * plan file .py  (on load_plans)       |
+|   qserver_client.py   REManagerAPI                                                         |
+|         |  0MQ request/reply  tcp://localhost:60615                                        |
+|         v                                                                                  |
+| RE Manager (start-re-manager) -- Redis            reads at start:                          |
+|         |                                           * qs-config.yml                        |
+|         |  runs plans & functions                   * user_group_permissions.yaml          |
+|         v                                           * existing_plans_and_devices.yaml      |
+| RE Worker (IPython kernel)                        imports when the env opens:              |
+|   oregistry, devices, plans, RE                     * <instrument>/startup.py              |
+|   read_device / set_device  <-- from apsbits        * iconfig.yml, devices.yml             |
+|                  init_instrument()                                                         |
++--------|-----------------------------------------------------------------------------------+
+         |  ophyd read / set
+         v
+     Hardware (EPICS IOCs)
+```
+
+bait_mcp doesn't know about instruments. It knows one address, the RE Manager's 0MQ
+port, and **whichever queueserver is listening there decides the instrument**: its
+`qs-config.yml` names the `startup_module` that the worker imports. BITS
+instruments use the queueserver's standard port `60615`, so bait_mcp's default
+(`tcp://localhost:60615`) reaches the instrument on the same machine.
+
+Each tool becomes one kind of queueserver request:
+
+- **Discovery** (`list_*`, `describe_*`) reads the allowed device and plan lists for
+  the user group.
+- **Plans and queue** (`add_plan`, `run_plan`, `start_queue`, ...) are direct RE
+  Manager calls. Clean and boring.
+- **Device I/O** calls `read_device` and `set_device`, two functions that BITS
+  defines in the worker (see [Device I/O](#device-io)).
+
+**What bait_mcp reads:** the flags its harness passes at launch, a YAML file only if
+`--config` is given, and plan files passed to `load_plans`. It never opens the
+instrument's files (`qs-config.yml`, `user_group_permissions.yaml`, `startup.py`,
+`devices.yml`, ...); the queueserver reads those, and bait_mcp sees their effect in
+the queueserver's replies.
+
+### Device I/O
+
+The queueserver has no generic "read/set this device" endpoint. It runs plans and
+*permitted functions that exist in the RE Worker namespace*. BITS supplies those
+functions: apsbits' `init_instrument()`, which every BITS `startup.py` already
+calls, puts `read_device(name)` and `set_device(name, value)` in the worker
+namespace. bait_mcp calls them with `function_execute`:
+
+- `read_device` runs in the background, so reads work while a plan is running.
+- `set_device` runs in the foreground, so the RunEngine serializes it and the
+  queueserver refuses it while a plan is running. That refusal is the safety
+  interlock.
+
+bait_mcp sends no code into the worker for device I/O. The only upload it ever
+makes is a plan file you pass to `load_plans`.
 
 ## What a BITS repo must provide (the instrument contract)
 
-bait_mcp works with **any** BITS instrument that satisfies this contract, and it
-does **not** require editing the instrument's `startup.py`. bait_mcp injects its
-`read_device`/`set_device` helpers into the running RE Worker namespace via
-`script_upload` (they read/set the live `oregistry`). The instrument must provide:
+bait_mcp works with **any** BITS instrument that satisfies this contract, with no
+edits to the instrument's `startup.py`:
 
-1. **Permission to call the injected functions.** The queueserver enforces
-   `allowed_functions` regardless of how a function was defined, so add the names
-   to the `allowed_functions` of the group bait_mcp connects as
-   (`qserver.user_group`, default `primary`) in
-   `qserver/user_group_permissions.yaml`:
+1. **apsbits newer than 2.0.4.** Its `init_instrument("guarneri")` puts
+   `read_device` and `set_device` in the worker namespace, and every BITS
+   `startup.py` already calls it. Device names passed to the tools are the
+   instrument registry's names. (Readings must be JSON-serializable; numpy-valued
+   signals may need coercion.)
+
+2. **Permission to call those functions.** The queueserver enforces
+   `allowed_functions`, so the group bait_mcp connects as (`qserver.user_group`,
+   default `primary`) must list them in `qserver/user_group_permissions.yaml`.
+   Instruments created from the current BITS template already do; older ones
+   add:
 
    ```yaml
    primary:
@@ -37,187 +149,107 @@ does **not** require editing the instrument's `startup.py`. bait_mcp injects its
    allow-all, e.g. `root` — which needs no per-name entry but grants broader
    privilege than required.)
 
-2. **An `oregistry` in the worker namespace.** The injected helpers resolve
-   devices via `oregistry[name]` — the standard BITS/Guarneri registry that
-   `startup.py` builds. Device names passed to the tools are its names. (Readings
-   must be JSON-serializable; numpy-valued signals may need coercion.)
+3. **The worker running in an IPython kernel** (`use_ipython_kernel: true` in
+   `qserver/qs-config.yml`, the BITS template default). BITS puts the functions
+   and the devices in `__main__`, which the queueserver only sees under the
+   IPython kernel.
 
-3. **A running queueserver with the environment open.** bait_mcp does not manage
+4. **A running queueserver with the environment open.** bait_mcp does not manage
    the queueserver lifecycle. If the environment is closed or the RE Manager is
    unreachable, device I/O returns `{"ok": false, "error": ...}`.
 
-Run **`bait-mcp-check`** to verify all three against a live instrument. It never
+Run **`bait-mcp-check`** to verify all of this against a live instrument. It never
 moves hardware, and for anything missing it prints the exact fix (the YAML to add,
 the `qserver` command to run). Exit code 0 means bait_mcp is ready to use.
 
-## How stuff works
-
-bait_mcp is a thin 0MQ client of the queueserver. Two kinds of operation:
-
-- **Plans / queue** — direct RE Manager calls (`list_plans`, `add_plan`,
-  `start_queue`, `run_plan`, …). Clean and boring.
-- **Device I/O** — the ugly part, described below.
-
-### Device I/O by function injection (the ugly bit)
-
-The queueserver has no generic "read/set this device" endpoint. It runs *plans*
-and *permitted functions that already exist in the RE Worker namespace*. We want
-ad-hoc reads/writes against the live devices **without** (a) standing up a second
-ophyd session inside bait_mcp, or (b) editing the instrument's `startup.py`.
-
-So bait_mcp does something a bit gross: on the first device call it
-**`script_upload`s a small string of Python** (`qserver_client.py:_DEVICE_IO_SCRIPT`)
-that *defines* `read_device`/`set_device` **into the running worker namespace**,
-then invokes them with `function_execute`. They run in the worker — where the live
-`oregistry` is — and hand the value back via the task result.
-
-Per device call (`_call_function`):
-
-1. `_ensure_device_functions()` — if not already done this session, `script_upload`
-   the definitions and cache a flag (one upload per environment, not per call).
-2. `function_execute(read_device|set_device, …)` → wait for the task → return value.
-3. If it fails because the function is missing (the environment was closed/reopened,
-   wiping the injected functions), reset the flag, re-inject once, and retry. The
-   check (`_is_missing_function`) matches stable tokens in the queueserver error —
-   the function name plus a "not available" phrase — rather than one exact string,
-   so a reworded message still self-heals.
-
-### Why it's ugly, and the sharp edges
-
-- **It `exec`s a code string into a live process.** That's a side channel, not an
-  API — bait_mcp carries device-I/O source as a string constant.
-- **The queueserver still gates it.** `function_execute` enforces
-  `allowed_functions` no matter how the function was defined, so the names must be
-  permitted (or you connect as an allow-all group). Injection buys "no `startup.py`
-  edit," **not** "no config at all."
-- **It assumes `oregistry`** exists in the worker namespace (BITS/Guarneri builds it).
-- **A first call while a plan is running may not inject** (the worker is busy). In
-  practice the functions inject on the first idle call and persist for the
-  environment's life, so this is a rare edge.
-
-### The clean alternative we rejected
-
-The obvious clean design is to define the two functions in the instrument's
-`startup.py`. The constraint is that `startup.py` must not be modified — so the
-injection is the price of keeping the instrument untouched.
-
 ## Install
 
-Install bait_mcp with pip **into the instrument's conda env**, the same env that
-has bluesky-queueserver and the `*-bits` package. Pin a release tag:
+1. Install into the **instrument's conda env**, the one that runs the queueserver:
 
-```bash
-conda activate <instrument-env>
-pip install "git+https://github.com/MDecarabas/bait_mcp@0.2.0"
-```
+   ```bash
+   conda activate <instrument-env>
+   pip install "git+https://github.com/MDecarabas/bait_mcp@0.2.0"
+   ```
 
-That puts three commands in the env:
+2. Check that the instrument is ready. It prints the fix for anything missing:
 
-- `bait-mcp-server`: the MCP server
-- `bait-mcp`: a launcher for the long-lived HTTP mode
-- `bait-mcp-check`: diagnostics
+   ```bash
+   bait-mcp-check --device <any_device>
+   ```
 
-MCP clients start servers with a minimal `PATH`, so give them the absolute path:
+3. Copy the server's full path, which your harness config needs:
 
-```bash
-conda run -n <instrument-env> which bait-mcp-server
-```
+   ```bash
+   which bait-mcp-server
+   ```
 
-Upgrade by installing a newer tag:
-`pip install --upgrade "git+https://github.com/MDecarabas/bait_mcp@<tag>"`.
+4. [Connect a harness](#connect-a-harness).
 
-**What it adds to the env.** bait_mcp brings in the MCP SDK (`mcp`). In a stock
-BITS env (Python 3.11, apsbits 1.0.3) that installed `mcp`, `sse-starlette`,
-`httpx-sse`, `PyJWT` and `cryptography`. It also upgraded one existing package,
-`cffi` 1.17 → 2.x, which `cryptography` requires. `pip check` stayed clean. To
-preview what it will change in your env, run
-`pip install --dry-run "git+https://github.com/MDecarabas/bait_mcp@0.2.0"` first.
+To see what pip will change in the env before installing, add `--dry-run`. To
+upgrade, run the `pip install` again with a newer tag.
 
-Then confirm the instrument is ready (see
-[the instrument contract](#what-a-bits-repo-must-provide-the-instrument-contract)):
+## Connect a harness
 
-```bash
-bait-mcp-check --zmq-control-addr tcp://localhost:60615 --device <any_device>
-```
+There are two ways to connect:
 
-## Launch
+- **stdio (most harnesses).** The harness starts `bait-mcp-server` itself, talks to
+  it over stdin/stdout, and stops it when it exits. You give the harness the
+  command and its arguments; you never run the server by hand.
+- **HTTP (one shared server).** You run `bait-mcp` once on the instrument machine,
+  and harnesses connect to it by URL. See [Shared HTTP server](#shared-http-server).
 
-There are two transports:
+Every stdio setup below needs the same two things: the **absolute path** to
+`bait-mcp-server` from [Install](#install), and **`--transport stdio`**, because the
+server defaults to HTTP. Add `--user`, `--user-group` or `--zmq-control-addr` only
+when the defaults don't fit (see the
+[command-line reference](#command-line-reference)). Paths in harness configs must
+be absolute: harnesses start servers from their own working directory.
 
-- **stdio** is what most MCP clients use. The client (Claude Code, aida, EAA)
-  starts `bait-mcp-server` itself and talks over stdin/stdout, so you never run it
-  by hand. See [MCP client configuration](#mcp-client-configuration).
-- **streamable-http** (the default) serves a long-lived HTTP endpoint that clients
-  connect to by URL.
-
-Every site setting is a flag, so no config file is needed:
-
-```bash
-bait-mcp-server --transport stdio --zmq-control-addr tcp://localhost:60615   # stdio
-bait-mcp --zmq-control-addr tcp://localhost:60615                            # HTTP via the launcher
-bait-mcp-server --zmq-control-addr tcp://localhost:60615                     # HTTP, frontend only
-```
-
-With the defaults the HTTP endpoint is `http://127.0.0.1:8051/mcp`.
-
-For stdio, use **`bait-mcp-server`**, not `bait-mcp`. The launcher manages an HTTP
-subprocess and a port, which is the wrong lifecycle for stdio: the client owns the
-process and the pipes. `host`/`port`/`path` are ignored under stdio.
-
-## MCP client configuration
-
-Site settings go in the args of **your** client config, not in this repo. Replace
-`/path/to/env` with the instrument env (see [Install](#install)). Only pass the
-flags whose defaults don't fit your site. The defaults are `tcp://localhost:60615`,
-user `bait_mcp` and group `primary`.
-
-### stdio (aida, and any client that uses the `mcpServers` format)
-
-```json
-{
-  "mcpServers": {
-    "bait": {
-      "command": "/path/to/env/bin/bait-mcp-server",
-      "args": ["--transport", "stdio",
-               "--zmq-control-addr", "tcp://localhost:60615",
-               "--user", "my_beamline"]
-    }
-  }
-}
-```
+End-to-end tested against a live queueserver: EAA over stdio and over HTTP. The
+other examples follow each harness's documented config format.
 
 ### Claude Code
 
 ```bash
-claude mcp add --scope user bait -- /path/to/env/bin/bait-mcp-server \
-    --transport stdio --zmq-control-addr tcp://localhost:60615
+claude mcp add --scope user bait -- /path/to/instrument-env/bin/bait-mcp-server --transport stdio
 ```
 
-`--scope user` makes it available in every project. `--scope project` writes a
-shareable `.mcp.json` instead.
+- `--scope user` makes bait available in every project. `--scope local` (the
+  default) limits it to the current directory. `--scope project` writes a
+  `.mcp.json` at the repo root to share, but the env path in it differs per machine.
+- Check it: `claude mcp list` in a shell, or `/mcp` inside Claude Code. You should
+  see `bait` with 12 tools.
 
-### HTTP
+Claude Code asks before every MCP tool call by default. To let the read-only tools
+run without asking, add them to `~/.claude/settings.json` (or a project's
+`.claude/settings.json`):
 
 ```json
 {
-  "mcpServers": {
-    "bait": { "url": "http://127.0.0.1:8051/mcp", "transport": "http" }
+  "permissions": {
+    "allow": [
+      "mcp__bait__read_device", "mcp__bait__list_devices", "mcp__bait__describe_device",
+      "mcp__bait__list_plans", "mcp__bait__describe_plan", "mcp__bait__queue_status"
+    ]
   }
 }
 ```
 
+Leave the six state-changing tools off that list so Claude Code keeps asking before
+anything moves, and don't use the blanket rule `mcp__bait`, which allows all 12.
+
 ### EAA
 
-EAA's `MCPTool` takes the same `mcpServers` dict, for stdio or HTTP. bait_mcp has
-no approval gate of its own, so require approval in EAA for the tools that
-actuate. Reads stay unprompted:
+EAA's `MCPTool` takes an `mcpServers` dict. bait_mcp has no approval gate of its
+own, so require approval in EAA for the state-changing tools; reads stay
+unprompted:
 
 ```python
 from eaa_core.tool.mcp_client import MCPTool
 
 bait = MCPTool({"mcpServers": {"bait": {
-    "command": "/path/to/env/bin/bait-mcp-server",
-    "args": ["--transport", "stdio", "--zmq-control-addr", "tcp://localhost:60615"],
+    "command": "/path/to/instrument-env/bin/bait-mcp-server",
+    "args": ["--transport", "stdio"],
 }}})
 ACTUATING = {"set_device", "run_plan", "add_plan", "start_queue", "stop_queue", "load_plans"}
 for spec in bait.exposed_tools:
@@ -227,7 +259,180 @@ task_manager.register_tools(bait)  # set approvals *before* registering
 ```
 
 EAA copies each tool's approval setting when the tool is registered, so the loop
-must run before `register_tools`.
+must run before `register_tools`. To use a [shared HTTP server](#shared-http-server)
+instead, replace the server entry with
+`{"url": "http://127.0.0.1:8051/mcp", "transport": "http"}`.
+
+### aida
+
+aida keeps its servers in `~/.aida/mcp.json` (or `$AIDA_HOME/mcp.json`). Add bait
+with aida's CLI. A value that starts with `-` is written `--arg=--name`:
+
+```bash
+aida mcp server add bait \
+  --command /path/to/instrument-env/bin/bait-mcp-server \
+  --arg=--transport --arg stdio
+aida mcp test bait        # starts it and lists the tools
+```
+
+Then mark the six state-changing tools "confirm before run" in aida's MCP tool
+permissions (the `confirm_tools` list in bait's `mcp.json` entry), so aida asks
+before each one.
+
+### Claude Desktop, Cursor and other `mcpServers` clients
+
+Most desktop clients read the same JSON block:
+
+```json
+{
+  "mcpServers": {
+    "bait": {
+      "command": "/path/to/instrument-env/bin/bait-mcp-server",
+      "args": ["--transport", "stdio"]
+    }
+  }
+}
+```
+
+For Claude Desktop the file is
+`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS,
+`%APPDATA%\Claude\claude_desktop_config.json` on Windows, or
+`~/.config/Claude/claude_desktop_config.json` on Linux. Restart Claude Desktop after
+editing it. It asks for approval before each tool call, and the server's stderr goes
+to `mcp-server-bait.log` in its log folder (`~/Library/Logs/Claude` on macOS). For
+Cursor, Windsurf and other clients, check the client's docs for where the file
+lives.
+
+### VS Code (GitHub Copilot)
+
+Copilot reads `.mcp.json` at the workspace root, or `~/.copilot/mcp-config.json`
+for every workspace. Same `mcpServers` block, with `"type": "stdio"`:
+
+```json
+{
+  "mcpServers": {
+    "bait": {
+      "type": "stdio",
+      "command": "/path/to/instrument-env/bin/bait-mcp-server",
+      "args": ["--transport", "stdio"],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+The older `.vscode/mcp.json` file with a `servers` key is deprecated in VS Code.
+
+### Codex
+
+```bash
+codex mcp add bait -- /path/to/instrument-env/bin/bait-mcp-server --transport stdio
+```
+
+This writes a `[mcp_servers.bait]` table to `~/.codex/config.toml`. **Raise the
+tool timeout there.** Codex gives up on a tool call after 60 s by default, and
+`set_device` waits for the move to finish:
+
+```toml
+[mcp_servers.bait]
+command = "/path/to/instrument-env/bin/bait-mcp-server"
+args = ["--transport", "stdio"]
+tool_timeout_sec = 600
+```
+
+Check it with `codex mcp list`, or `/mcp` inside Codex.
+
+### Shared HTTP server
+
+Run one long-lived server on the instrument machine, and point harnesses at its
+URL:
+
+```bash
+bait-mcp                       # serves http://127.0.0.1:8051/mcp
+```
+
+- **Claude Code:** `claude mcp add --transport http bait http://127.0.0.1:8051/mcp`
+- **EAA:** `{"mcpServers": {"bait": {"url": "http://127.0.0.1:8051/mcp", "transport": "http"}}}`
+
+Two cautions:
+
+- **The endpoint has no authentication.** It binds `127.0.0.1` (this machine only)
+  by default. `--mcp-host 0.0.0.0` exposes it to the network, and then anyone who
+  can reach the port can move hardware.
+- **Starting `bait-mcp` stops every other `bait-mcp*` process on the machine**,
+  including stdio servers that aida or Claude Code started. It does this so a
+  stale server can't hold the port.
+
+## Command-line reference
+
+Settings are applied in this order, later ones winning: built-in defaults, then the
+`--config` YAML file (if given), then flags.
+
+### `bait-mcp-server`
+
+The MCP server. Harnesses run this one.
+
+| Argument | Values | Default | What it does |
+|---|---|---|---|
+| `--transport` | `stdio`, `streamable-http` | `streamable-http` | **`stdio`**: speak MCP on stdin/stdout. The harness starts and stops the process, and `--host`/`--port`/`--path` are ignored. Use this in every harness config. **`streamable-http`**: serve an HTTP endpoint at `http://HOST:PORT/PATH` that clients connect to by URL; runs until stopped. |
+| `--zmq-control-addr` | `tcp://HOST:PORT` | `tcp://localhost:60615` | Where the RE Manager listens. The default reaches a queueserver on the same machine on the standard BITS port. Change it only for a queueserver on another machine or a non-default port. Use a host name, not the `*` from `qs-config.yml`. |
+| `--user` | any name | `bait_mcp` | Name recorded with each queue item and function call, so the queue history shows who ran what. It doesn't affect permissions. |
+| `--user-group` | a group in the instrument's `user_group_permissions.yaml` | `primary` | Permission group for every request. It decides which plans, devices and functions bait_mcp may use, and it must allow `read_device` and `set_device`. |
+| `--host` | IP address or host name | `127.0.0.1` | HTTP only. Address to listen on. `127.0.0.1` accepts connections from this machine only. `0.0.0.0` accepts them from any network interface, with no authentication. |
+| `--port` | port number | `8051` | HTTP only. Port to listen on. |
+| `--path` | URL path | `/mcp` | HTTP only. Path of the MCP endpoint. |
+| `--config` | path to a YAML file | none | Optional settings file; see [Config file](#config-file). Use an absolute path. |
+
+### `bait-mcp`
+
+The launcher for a [shared HTTP server](#shared-http-server). It always uses HTTP,
+so don't use it in a stdio harness config.
+
+| Argument | Default | What it does |
+|---|---|---|
+| `--mcp-host` | `127.0.0.1` | Passed to the server as `--host`. |
+| `--mcp-port` | `8051` | Passed to the server as `--port`. |
+| `--mcp-path` | `/mcp` | Passed to the server as `--path`. |
+| `--zmq-control-addr`, `--user`, `--user-group` | as above | Passed to the server unchanged. |
+| `--config` | none | Read by the launcher and passed to the server. |
+
+On start it stops any other `bait-mcp*` processes, then starts `bait-mcp-server`. On
+Ctrl-C or SIGTERM it stops the server, waiting `launcher.shutdown_timeout_s`
+(5 s) before killing it.
+
+### `bait-mcp-check`
+
+Checks that bait_mcp can drive the instrument, and prints the fix for each problem
+it finds. It never moves hardware.
+
+| Argument | Default | What it does |
+|---|---|---|
+| `--zmq-control-addr`, `--user`, `--user-group`, `--config` | as above | Same meaning as for `bait-mcp-server`. Pass the same values your harness uses. |
+| `--device` | none | Also read this device for real. Without it, the check only runs probes that touch no device. |
+
+It checks, in order: the RE Manager is reachable, the environment is open, the
+group can see devices and plans, the manager is idle, and `read_device` and
+`set_device` are permitted and present in the worker. It exits with 0 when
+everything passes and 1 otherwise, so scripts can use it.
+
+### Config file
+
+Optional. Every setting a site normally changes has a flag, so most sites need no
+file. A YAML file passed with `--config` overrides the defaults below, and flags
+override it. Keep it **outside this repo** (pip doesn't install `configs/`), and
+pass its absolute path. `configs/example.yaml` is a template.
+
+| Key | Default | Flag | Meaning |
+|---|---|---|---|
+| `mcp.transport` | `streamable-http` | `--transport` | See `--transport` above. |
+| `mcp.host` | `127.0.0.1` | `--host` / `--mcp-host` | HTTP listen address. |
+| `mcp.port` | `8051` | `--port` / `--mcp-port` | HTTP port. |
+| `mcp.path` | `/mcp` | `--path` / `--mcp-path` | HTTP path. |
+| `qserver.zmq_control_addr` | `tcp://localhost:60615` | `--zmq-control-addr` | RE Manager address. |
+| `qserver.user` | `bait_mcp` | `--user` | Name recorded in the queue history. |
+| `qserver.user_group` | `primary` | `--user-group` | Permission group. |
+| `qserver.timeout` | `600` | none | Seconds to wait for a device call (the default `timeout` of `read_device`/`set_device`) or a `load_plans` upload to finish. |
+| `launcher.shutdown_timeout_s` | `5.0` | none | Seconds `bait-mcp` waits for the server to stop before killing it. |
 
 ## Migrating from a clone with `configs/local.yaml`
 
@@ -254,49 +459,6 @@ these steps in order:
 3. **Restart the client** and confirm the bait tools appear. After that the clone
    is no longer needed.
 
-## Tools
-
-All tools return `{"ok": true, ...}` on success or `{"ok": false, "error": ...}`
-on failure (e.g. queueserver unreachable, environment closed, unknown name).
-
-| Tool | Purpose |
-|---|---|
-| `read_device(name, timeout=None)` | Read a device's value (background; works during a plan). Returns `{ok, value}`. |
-| `set_device(name, value, timeout=None)` | Set a device (foreground; refused mid-plan). Actuates immediately — no HITL. |
-| `list_devices()` | Device names exposed to this user group. |
-| `describe_device(name)` | The queueserver's description of one device. |
-| `list_plans()` | Plan names exposed to this user group. |
-| `describe_plan(name)` | A plan's parameter signature. |
-| `load_plans(path)` | Upload a Python plan file (read on the bait_mcp host) into the worker so its plans become queueable; returns the refreshed allowed-plans list. Needs env open + idle worker; the plan name must be permitted. |
-| `queue_status()` | RE Manager status (`manager_state`, running item, queue size). |
-| `add_plan(name, args=None, kwargs=None)` | Enqueue a plan (does not start it). |
-| `start_queue()` / `stop_queue()` | Start / stop queue execution. |
-| `run_plan(name, args=None, kwargs=None)` | Execute a plan immediately. Requires the env open. Actuates — no HITL. |
-
-**Preconditions:** the queueserver must be running with its environment open, and
-the instrument must satisfy the contract above — permit the injected functions and
-expose an `oregistry`. When they aren't met, tools return
-`{"ok": false, "error": ...}` rather than hanging.
-
-## Configuration reference
-
-Config layering, per process: `DEFAULT_CONFIG` (`config.py`), then YAML
-(`--config`), then CLI flags. The YAML file is optional, because every setting a
-site normally changes has a flag. If you do use one, keep it **outside this repo**
-(`configs/example.yaml` is a template).
-
-| Key | Meaning | Default | CLI override |
-|---|---|---|---|
-| `mcp.transport` | `streamable-http` or `stdio` (stdio for Claude Code / a harness) | `streamable-http` | `--transport` |
-| `mcp.host` | HTTP bind host (loopback by default; it can write/run) | `127.0.0.1` | `--mcp-host` / `--host` |
-| `mcp.port` | HTTP bind port | `8051` | `--mcp-port` / `--port` |
-| `mcp.path` | HTTP path | `/mcp` | `--mcp-path` / `--path` |
-| `qserver.zmq_control_addr` | RE Manager 0MQ control address | `tcp://localhost:60615` | `--zmq-control-addr` |
-| `qserver.timeout` | Seconds to await a task/function | `600` | — |
-| `qserver.user` | Identity bait_mcp presents | `bait_mcp` | `--user` |
-| `qserver.user_group` | Permission group (must allow the functions/plans) | `primary` | `--user-group` |
-| `launcher.shutdown_timeout_s` | Grace period before children are killed | `5.0` | — |
-
 ## Potential issues
 
 Device I/O returns `{"ok": false, "error": ...}` instead of raising, so problems show
@@ -304,36 +466,21 @@ up as failed tool calls, not crashes. Run `bait-mcp-check` first: it detects the
 setup problems below and prints the fix for each. The common ones and how to clear
 them quickly:
 
-### First device call during a running plan fails to inject
-
-**Symptom.** Right after bait_mcp starts, the *first* `read_device`/`set_device` call
-returns `{"ok": false}` with a "not found in the worker namespace" error — but only
-when that first call happens while a plan is running.
-
-**Cause.** bait_mcp injects its `read_device`/`set_device` helpers lazily, on the
-first device call, via `script_upload` — which needs an **idle** worker. If the very
-first call lands mid-plan, the worker is busy and injection can't happen, so the call
-fails. It is *not* a permissions or connectivity problem.
-
-**Fix / avoid.** Warm up the injection once while the queueserver is idle, **before**
-starting a plan — e.g. call `read_device` on any device once after the environment
-opens. The helpers then persist for the life of the environment, so later reads work
-normally *during* plans. If you hit the error mid-plan, just retry the call once the
-queue goes idle and it will self-heal. (An environment restart wipes the helpers; the
-next call re-injects them automatically.)
-
 ### Every call fails with a connectivity / closed-environment error
 
 The queueserver must be running **with its environment open** — bait_mcp does not
-manage its lifecycle. Open the environment, and check `qserver.zmq_control_addr`
-matches the RE Manager's `qs-config.yml`.
+manage its lifecycle. Open the environment, and check that `--zmq-control-addr`
+(default `tcp://localhost:60615`) matches the RE Manager's `qs-config.yml`.
 
 ### Device calls fail but plans and discovery work
 
-The injected functions aren't permitted for your group. Add `read_device`/`set_device`
-to the group's `allowed_functions` (see [the instrument contract](#what-a-bits-repo-must-provide-the-instrument-contract))
-— injection buys "no `startup.py` edit," not "no config." After editing any
-`qserver/*.yaml`, reload permissions so the change takes effect (see below).
+Either the device functions aren't permitted for your group, or the instrument's
+apsbits is too old to provide them ("not found in the worker namespace").
+`bait-mcp-check` tells you which. For permissions, add `read_device`/`set_device`
+to the group's `allowed_functions` (see [the instrument contract](#what-a-bits-repo-must-provide-the-instrument-contract)).
+For a missing function, upgrade apsbits in the instrument's env to a release newer
+than 2.0.4 and reopen the environment. After editing any `qserver/*.yaml`, reload
+permissions so the change takes effect (see below).
 
 ### Edited a permissions/devices YAML but the change isn't visible
 
@@ -358,7 +505,7 @@ qserver permissions reload lists   # also reload existing_plans_and_devices.yaml
 default `tcp://localhost:60615`, pass `-a <qserver.zmq_control_addr>`.)
 
 - Plain `permissions reload` covers the common case — editing
-  **`user_group_permissions.yaml`** (allowing the injected functions, or changing
+  **`user_group_permissions.yaml`** (allowing `read_device`/`set_device`, or changing
   which *existing* devices/plans a group may use). No environment restart.
 - Use `permissions reload lists` when you also edited
   **`existing_plans_and_devices.yaml`**. Note that list is generated when the
@@ -386,13 +533,6 @@ queueserver only sees `__main__` when its worker runs in an IPython kernel, so w
 **Fix.** Keep the BITS template's `worker: use_ipython_kernel: true` in
 `qserver/qs-config.yml` (the env needs `ipykernel`), then reopen the environment.
 
-### Pydantic "server/discover" errors in the server log when EAA connects
-
-Newer MCP clients, including the `fastmcp` that EAA uses, first try a newer
-protocol request (`server/discover`). bait_mcp's MCP SDK (pinned `<2.0`) rejects
-it, logs a block of pydantic validation errors to stderr, and the client falls back
-to the standard handshake. This is harmless: all tools are listed and work.
-
 ## Safety / HITL
 
 `set_device` and `run_plan` actuate immediately. There is **no** human-in-the-loop
@@ -410,38 +550,3 @@ writes; it does **not** see motion started outside the queueserver — a manual
 bluesky-queueserver model). If that does not hold at your beamline, fix it at the
 access-control layer (EPICS access security, or route all writes through the
 queueserver) — **not** with a per-device check here.
-
-### Do not add a per-device "is it moving?" guard
-
-It is tempting to make the instrument's `set_device` refuse when `device.moving` is
-true, to catch external motion. Don't — it does more harm than good:
-
-- **False safety (race).** "Check `moving`, then set" is a time-of-check/time-of-use
-  race: the device can start moving in the gap. It looks like an interlock but does
-  not guarantee one.
-- **Partial, inconsistent coverage.** Only devices with a busy signal
-  (`EpicsMotor.moving`) are covered; plain `Signal`s, detectors, and sim devices
-  (`SynAxis`) have none, so the guard is a silent no-op there. Protection that
-  exists for some devices but not others is worse than none, because it gets
-  trusted.
-- **Blocks legitimate retargeting.** An agent intentionally changing a moving
-  motor's target — a valid operation — would be refused.
-- **False confidence.** It masks the real problem (two independent controllers on
-  one PV is unsafe regardless) and discourages the actual fix: single-controller
-  enforcement.
-
-The safe default is the operational model above, not a `.moving` check.
-
-## Development
-
-```bash
-git clone https://github.com/MDecarabas/bait_mcp && cd bait_mcp
-uv sync                    # or, inside a conda env: pip install -e .
-PYTHONPATH=src python -m pytest tests/ -q    # unit tests (mocked REManagerAPI)
-python -m ruff check src/bait_mcp tests      # lint
-```
-
-**Releasing.** Bump `version` in `pyproject.toml` and `__version__` in
-`src/bait_mcp/__init__.py`, run `uv lock`, commit, then tag the commit with the
-bare version (`git tag 0.2.0`, no `v` prefix) and push the tag. Users install by
-tag, so a release isn't available until its tag is on GitHub.

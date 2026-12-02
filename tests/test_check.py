@@ -91,19 +91,15 @@ def test_unpermitted_functions_print_one_yaml_fix(capsys):
     assert out.count("permissions reload") == 1
 
 
-def test_missing_oregistry_is_reported(capsys):
+def test_missing_functions_point_to_apsbits(capsys):
+    # The instrument's apsbits predates the built-in read_device/set_device.
     client = FakeClient()
-    client.read_probe = {"ok": False, "error": "NameError: name 'oregistry' is not defined"}
+    missing = "Function '{}' is not found in the worker namespace"
+    client.read_probe = {"ok": False, "error": missing.format("read_device")}
+    client.set_probe = {"ok": False, "error": missing.format("set_device")}
     ok, out = run(client, capsys)
-    assert not ok and "init_instrument" in out
-
-
-def test_failed_injection_is_reported(capsys):
-    client = FakeClient()
-    client.read_probe = {"ok": False, "error": "Function 'read_device' is not found in "
-                                               "the worker namespace"}
-    ok, out = run(client, capsys)
-    assert not ok and "script_upload" in out
+    assert not ok
+    assert "Upgrade apsbits" in out and "init_instrument" in out
 
 
 def test_invalid_address_is_reported_not_raised(monkeypatch, capsys):

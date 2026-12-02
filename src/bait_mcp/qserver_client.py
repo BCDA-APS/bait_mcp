@@ -6,29 +6,14 @@ from typing import Any
 from bluesky_queueserver_api import BFunc, BPlan
 from bluesky_queueserver_api.zmq import REManagerAPI
 
-# Injected into the RE Worker namespace via script_upload so bait_mcp works
-# against an unmodified instrument startup.py. The functions read/set the live
-# oregistry; their names must still be permitted in user_group_permissions.yaml
-# (the queueserver enforces allowed_functions regardless of how a function was
-# defined). Return values must be JSON-serializable.
-_DEVICE_IO_SCRIPT = """
-def read_device(name):
-    return {signal: dict(reading) for signal, reading in oregistry[name].read().items()}
-
-def set_device(name, value):
-    status = oregistry[name].set(value)
-    status.wait()
-    return {"device": name, "value": value}
-"""
-
 
 class QServerClient:
     """Thin, synchronous wrapper over the bluesky-queueserver 0MQ control API.
 
-    bait_mcp holds no devices of its own. Device reads/writes run as functions in
-    the RE Worker's live session (``function_execute``); those functions are
-    injected via ``script_upload`` so the instrument ``startup.py`` is unmodified,
-    but their names must still be permitted in ``user_group_permissions.yaml``.
+    bait_mcp holds no devices of its own. Device reads/writes call the
+    ``read_device``/``set_device`` functions that BITS (apsbits ``init_instrument``)
+    puts in the RE Worker's live session, via ``function_execute``; their names
+    must be permitted in ``user_group_permissions.yaml``.
     Plans use the queue. Every method normalizes to ``{"ok": bool, ...}`` so the
     MCP tools return a stable shape and never raise across the tool boundary.
 
@@ -46,7 +31,6 @@ class QServerClient:
         self._user = qs.get("user", "bait_mcp")
         self._user_group = qs.get("user_group", "primary")
         self._api = REManagerAPI(zmq_control_addr=qs["zmq_control_addr"])
-        self._functions_injected = False
 
     # ---- helpers -----------------------------------------------------------
 
@@ -54,22 +38,10 @@ class QServerClient:
     def _err(exc: Exception) -> dict[str, Any]:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    def _ensure_device_functions(self) -> None:
-        """Inject read_device/set_device into the worker namespace (once per env)."""
-        if self._functions_injected:
-            return
-        try:
-            resp = self._api.script_upload(
-                _DEVICE_IO_SCRIPT, update_lists=False, update_re=False
-            )
-            self._api.wait_for_completed_task(resp["task_uid"], timeout=self._timeout)
-            self._functions_injected = True
-        except Exception:  # noqa: BLE001 - the device call surfaces the real error
-            pass
-
-    def _invoke(
+    def _call_function(
         self, name: str, args: list[Any], *, background: bool, timeout: float | None
     ) -> dict[str, Any]:
+        """Run a worker-namespace function via function_execute and return its result."""
         try:
             resp = self._api.function_execute(
                 BFunc(name, *args),
@@ -83,35 +55,6 @@ class QServerClient:
         except Exception as exc:  # noqa: BLE001 - normalize all failures for the tool
             return self._err(exc)
         return self._normalize_task_result(result)
-
-    def _call_function(
-        self, name: str, args: list[Any], *, background: bool, timeout: float | None
-    ) -> dict[str, Any]:
-        """Inject our functions if needed, call one, and re-inject once if the
-        environment was restarted and the function vanished."""
-        self._ensure_device_functions()
-        out = self._invoke(name, args, background=background, timeout=timeout)
-        if not out["ok"] and self._is_missing_function(name, out.get("error", "")):
-            self._functions_injected = False
-            self._ensure_device_functions()
-            out = self._invoke(name, args, background=background, timeout=timeout)
-        return out
-
-    @staticmethod
-    def _is_missing_function(name: str, error: Any) -> bool:
-        """True if `error` looks like the queueserver reporting our injected
-        function is absent (the environment was restarted, wiping it).
-
-        The real message is ``Function 'read_device' is not found in the worker
-        namespace`` (queueserver ``profile_ops.py``). We match on stable tokens —
-        the function name plus a "not available" phrase — rather than that one
-        exact string, so a reworded queueserver message still triggers the
-        re-inject. The function name keeps this from firing on ordinary device
-        errors (e.g. a bad device name), whose traceback lacks those phrases."""
-        err = str(error).lower()
-        return name.lower() in err and any(
-            phrase in err for phrase in ("not found", "not defined", "does not exist")
-        )
 
     @staticmethod
     def _normalize_task_result(result: Any) -> dict[str, Any]:

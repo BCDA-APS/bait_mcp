@@ -2,10 +2,10 @@
 
 Prints PASS/FAIL per check with the exact fix for each failure; exits 0 only if
 everything passes. It never moves hardware: the two function probes call the
-injected helpers with arguments that fail inside the helper before any device
-is touched (``read_device`` on a name that cannot exist, ``set_device`` with no
-arguments). Reaching the helper at all proves the function is permitted for the
-group and injected into the worker.
+instrument's ``read_device``/``set_device`` with arguments that fail inside the
+function before any device is touched (``read_device`` on a name that cannot
+exist, ``set_device`` with no arguments). Reaching the function at all proves it
+is permitted for the group and present in the worker.
 """
 
 from __future__ import annotations
@@ -41,14 +41,11 @@ then reload permissions (no restart needed):
 
     qserver -a {addr} permissions reload"""
 
-NO_OREGISTRY_FIX = """\
-bait_mcp's helpers look devices up with oregistry[name]. A BITS startup.py
-creates it (instrument, oregistry = init_instrument(...)); the instrument's
-startup module must leave a name 'oregistry' in the worker namespace."""
-
-NOT_INJECTED_FIX = """\
-bait_mcp could not inject its helpers (script_upload failed). Check the RE
-Manager console output for the script_upload error."""
+MISSING_FIX = """\
+apsbits provides read_device/set_device: init_instrument() puts them in the worker.
+Upgrade apsbits in the instrument's env to a release newer than 2.0.4, make sure
+startup.py calls init_instrument("guarneri"), keep use_ipython_kernel: true in
+qserver/qs-config.yml, then reopen the environment."""
 
 
 def _report(ok: bool, label: str, fix: str | None = None) -> bool:
@@ -60,16 +57,14 @@ def _report(ok: bool, label: str, fix: str | None = None) -> bool:
 
 def _classify(result: dict[str, Any], expected: str) -> str:
     """What a probe's result means. The probes are built to fail inside the
-    helper, so failing with ``expected`` in the error is the good outcome."""
+    function, so failing with ``expected`` in the error is the good outcome."""
     err = str(result.get("error", ""))
     if result["ok"] or expected in err:
         return "ok"
     if "is not allowed for users" in err:
         return "not_permitted"
-    if "oregistry" in err and "not defined" in err:
-        return "no_oregistry"
     if "not found in the worker namespace" in err:
-        return "not_injected"
+        return "missing"
     return "other"
 
 
@@ -103,7 +98,6 @@ def run_checks(client: Any, *, addr: str, group: str, device: str | None = None)
             "The remaining checks need an idle worker. Rerun when the queue is idle.",
         )
 
-    # The read probe runs first: it is the call that injects the helpers.
     probes = {
         "read_device": (client.read_device(PROBE_DEVICE), PROBE_DEVICE),
         "set_device": (
@@ -116,14 +110,12 @@ def run_checks(client: Any, *, addr: str, group: str, device: str | None = None)
     for name, (result, expected) in probes.items():
         kind = _classify(result, expected)
         if kind == "ok":
-            _report(True, f"{name} permitted for {group!r} and injected")
+            _report(True, f"{name} permitted for {group!r} and present in the worker")
         elif kind == "not_permitted":
             not_permitted.append(name)
             all_ok = _report(False, f"{name} permitted for {group!r}")
-        elif kind == "no_oregistry":
-            all_ok = _report(False, "instrument exposes 'oregistry'", NO_OREGISTRY_FIX)
-        elif kind == "not_injected":
-            all_ok = _report(False, f"{name} injected into the worker", NOT_INJECTED_FIX)
+        elif kind == "missing":
+            all_ok = _report(False, f"{name} present in the worker", MISSING_FIX)
         else:
             all_ok = _report(False, f"{name} probe: {result.get('error')}")
     if not_permitted:

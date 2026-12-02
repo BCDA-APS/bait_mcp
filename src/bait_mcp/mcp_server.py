@@ -4,14 +4,15 @@ import argparse
 import asyncio
 from typing import Annotated, Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
+from . import __version__
 from .config import add_qserver_args, apply_qserver_args, load_config
 from .qserver_client import QServerClient
 
 
-def create_app(config: dict[str, Any], host: str, port: int, path: str) -> FastMCP:
-    mcp = FastMCP("bait_mcp Ophyd Tools", host=host, port=port, streamable_http_path=path)
+def create_app(config: dict[str, Any]) -> MCPServer:
+    mcp = MCPServer("bait_mcp Ophyd Tools", version=__version__)
     client = QServerClient(config)
 
     async def call(method: str, *args: Any, **kwargs: Any) -> Any:
@@ -161,8 +162,11 @@ def main() -> None:
     port = args.port or int(config["mcp"]["port"])
     path = args.path or config["mcp"]["path"]
 
-    mcp = create_app(config=config, host=host, port=port, path=path)
-    mcp.run(transport=transport)
+    mcp = create_app(config=config)
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+    else:  # MCP SDK 2.x takes the HTTP options on run(), not the constructor
+        mcp.run(transport="streamable-http", host=host, port=port, streamable_http_path=path)
 
 
 if __name__ == "__main__":
