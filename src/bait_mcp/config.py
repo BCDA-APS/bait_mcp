@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -56,3 +57,29 @@ def load_config(path: str | None) -> dict[str, Any]:
     if not isinstance(loaded, dict):
         raise ValueError(f"Config file must contain a YAML mapping: {config_path}")
     return deep_merge(config, loaded)
+
+
+# qserver keys settable from the command line, so a site's settings can live in
+# its MCP client config (args) instead of a YAML file. Flag = key with '-' for '_'.
+QSERVER_CLI_KEYS = ("zmq_control_addr", "user", "user_group")
+
+
+def add_qserver_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--zmq-control-addr",
+        help="RE Manager 0MQ control address (qserver.zmq_control_addr).",
+    )
+    parser.add_argument("--user", help="Identity presented to the queueserver (qserver.user).")
+    parser.add_argument(
+        "--user-group",
+        help="Queueserver permission group; must permit read_device/set_device "
+        "(qserver.user_group).",
+    )
+
+
+def apply_qserver_args(config: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Overlay qserver CLI flags that were given onto ``config`` (flags beat YAML)."""
+    overrides = {
+        key: getattr(args, key) for key in QSERVER_CLI_KEYS if getattr(args, key) is not None
+    }
+    return deep_merge(config, {"qserver": overrides})

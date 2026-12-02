@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .config import load_config
+from .config import add_qserver_args, apply_qserver_args, load_config
 from .qserver_client import QServerClient
 
 
@@ -149,12 +149,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", help="MCP HTTP bind host.")
     parser.add_argument("--port", type=int, help="MCP HTTP bind port.")
     parser.add_argument("--path", help="MCP HTTP path.")
+    add_qserver_args(parser)
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    config = load_config(args.config)
+    config = apply_qserver_args(load_config(args.config), args)
     transport = args.transport or config["mcp"].get("transport", "streamable-http")
     host = args.host or config["mcp"]["host"]
     port = args.port or int(config["mcp"]["port"])
