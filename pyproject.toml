@@ -1,11 +1,11 @@
 [project]
 name = "bait-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server exposing a Bluesky/BITS instrument to LLM agents via the bluesky-queueserver."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.9.0,<2.0",
+    "mcp>=2,<3",
     "pyyaml>=6.0.0",
     "bluesky-queueserver-api>=0.0.13",
 ]
@@ -16,6 +16,7 @@ dev = ["pytest>=8.0.0"]
 [project.scripts]
 bait-mcp = "bait_mcp.launcher:main"
 bait-mcp-server = "bait_mcp.mcp_server:main"
+bait-mcp-check = "bait_mcp.check:main"
 
 [build-system]
 requires = ["hatchling"]

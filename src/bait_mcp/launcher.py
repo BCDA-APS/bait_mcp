@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from .config import load_config
+from .config import QSERVER_CLI_KEYS, add_qserver_args, load_config
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -18,6 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mcp-host", help="MCP HTTP bind host.")
     parser.add_argument("--mcp-port", type=int, help="MCP HTTP bind port.")
     parser.add_argument("--mcp-path", help="MCP HTTP path.")
+    add_qserver_args(parser)  # forwarded to the frontend as-is
     return parser
 
 
@@ -129,6 +130,10 @@ def main() -> int:
     ]
     if args.config:
         mcp_cmd.extend(["--config", args.config])
+    for key in QSERVER_CLI_KEYS:
+        value = getattr(args, key)
+        if value is not None:
+            mcp_cmd.extend(["--" + key.replace("_", "-"), value])
 
     # Clean up any orphaned bait_mcp frontend before starting.
     kill_stale_servers(shutdown_timeout_s)
