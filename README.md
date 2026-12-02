@@ -46,6 +46,10 @@ does **not** require editing the instrument's `startup.py`. bait_mcp injects its
    the queueserver lifecycle. If the environment is closed or the RE Manager is
    unreachable, device I/O returns `{"ok": false, "error": ...}`.
 
+Run **`bait-mcp-check`** to verify all three against a live instrument. It never
+moves hardware, and for anything missing it prints the exact fix (the YAML to add,
+the `qserver` command to run). Exit code 0 means bait_mcp is ready to use.
+
 ## How stuff works
 
 bait_mcp is a thin 0MQ client of the queueserver. Two kinds of operation:
@@ -97,73 +101,158 @@ The obvious clean design is to define the two functions in the instrument's
 `startup.py`. The constraint is that `startup.py` must not be modified — so the
 injection is the price of keeping the instrument untouched.
 
-## Setup
+## Install
+
+Install bait_mcp with pip **into the instrument's conda env**, the same env that
+has bluesky-queueserver and the `*-bits` package. Pin a release tag:
 
 ```bash
-uv sync
-# Or install into the conda env that has bluesky-queueserver-api:
-conda run -n bait_mcp_dev pip install -e .
+conda activate <instrument-env>
+pip install "git+https://github.com/MDecarabas/bait_mcp@0.2.0"
+```
 
-cp configs/example.yaml configs/local.yaml   # then edit qserver.zmq_control_addr
+That puts three commands in the env:
+
+- `bait-mcp-server`: the MCP server
+- `bait-mcp`: a launcher for the long-lived HTTP mode
+- `bait-mcp-check`: diagnostics
+
+MCP clients start servers with a minimal `PATH`, so give them the absolute path:
+
+```bash
+conda run -n <instrument-env> which bait-mcp-server
+```
+
+Upgrade by installing a newer tag:
+`pip install --upgrade "git+https://github.com/MDecarabas/bait_mcp@<tag>"`.
+
+**What it adds to the env.** bait_mcp brings in the MCP SDK (`mcp`). In a stock
+BITS env (Python 3.11, apsbits 1.0.3) that installed `mcp`, `sse-starlette`,
+`httpx-sse`, `PyJWT` and `cryptography`. It also upgraded one existing package,
+`cffi` 1.17 → 2.x, which `cryptography` requires. `pip check` stayed clean. To
+preview what it will change in your env, run
+`pip install --dry-run "git+https://github.com/MDecarabas/bait_mcp@0.2.0"` first.
+
+Then confirm the instrument is ready (see
+[the instrument contract](#what-a-bits-repo-must-provide-the-instrument-contract)):
+
+```bash
+bait-mcp-check --zmq-control-addr tcp://localhost:60615 --device <any_device>
 ```
 
 ## Launch
 
-Two transports. **streamable-http** (default) serves a long-lived HTTP endpoint;
-**stdio** speaks MCP over stdin/stdout for drop-in use in Claude Code or another
-harness that launches the server as a subprocess.
+There are two transports:
 
-### HTTP (default)
+- **stdio** is what most MCP clients use. The client (Claude Code, aida, EAA)
+  starts `bait-mcp-server` itself and talks over stdin/stdout, so you never run it
+  by hand. See [MCP client configuration](#mcp-client-configuration).
+- **streamable-http** (the default) serves a long-lived HTTP endpoint that clients
+  connect to by URL.
 
-```bash
-uv run bait-mcp --config configs/local.yaml           # launcher + frontend
-uv run bait-mcp-server --config configs/local.yaml     # frontend only (standalone)
-```
-
-With the defaults the MCP endpoint is `http://127.0.0.1:8051/mcp`.
-
-### stdio (for Claude Code / other harnesses)
+Every site setting is a flag, so no config file is needed:
 
 ```bash
-uv run bait-mcp-server --transport stdio --config configs/local.yaml
+bait-mcp-server --transport stdio --zmq-control-addr tcp://localhost:60615   # stdio
+bait-mcp --zmq-control-addr tcp://localhost:60615                            # HTTP via the launcher
+bait-mcp-server --zmq-control-addr tcp://localhost:60615                     # HTTP, frontend only
 ```
 
-Use **`bait-mcp-server`**, not `bait-mcp`: the launcher manages an HTTP subprocess
-and a port, which is the wrong lifecycle for stdio (the harness owns the process and
-the pipes). `host`/`port`/`path` are ignored under stdio. You can also set
-`mcp.transport: stdio` in the config instead of passing the flag.
+With the defaults the HTTP endpoint is `http://127.0.0.1:8051/mcp`.
+
+For stdio, use **`bait-mcp-server`**, not `bait-mcp`. The launcher manages an HTTP
+subprocess and a port, which is the wrong lifecycle for stdio: the client owns the
+process and the pipes. `host`/`port`/`path` are ignored under stdio.
 
 ## MCP client configuration
+
+Site settings go in the args of **your** client config, not in this repo. Replace
+`/path/to/env` with the instrument env (see [Install](#install)). Only pass the
+flags whose defaults don't fit your site. The defaults are `tcp://localhost:60615`,
+user `bait_mcp` and group `primary`.
+
+### stdio (aida, and any client that uses the `mcpServers` format)
+
+```json
+{
+  "mcpServers": {
+    "bait": {
+      "command": "/path/to/env/bin/bait-mcp-server",
+      "args": ["--transport", "stdio",
+               "--zmq-control-addr", "tcp://localhost:60615",
+               "--user", "my_beamline"]
+    }
+  }
+}
+```
+
+### Claude Code
+
+```bash
+claude mcp add --scope user bait -- /path/to/env/bin/bait-mcp-server \
+    --transport stdio --zmq-control-addr tcp://localhost:60615
+```
+
+`--scope user` makes it available in every project. `--scope project` writes a
+shareable `.mcp.json` instead.
 
 ### HTTP
 
 ```json
 {
   "mcpServers": {
-    "bait_mcp": { "url": "http://127.0.0.1:8051/mcp", "transport": "http" }
+    "bait": { "url": "http://127.0.0.1:8051/mcp", "transport": "http" }
   }
 }
 ```
 
-This is the shape `eaa_core.tool.mcp_client.MCPTool` expects.
+### EAA
 
-### stdio (Claude Code)
+EAA's `MCPTool` takes the same `mcpServers` dict, for stdio or HTTP. bait_mcp has
+no approval gate of its own, so require approval in EAA for the tools that
+actuate. Reads stay unprompted:
 
-```json
-{
-  "mcpServers": {
-    "bait_mcp": {
-      "command": "uv",
-      "args": ["run", "bait-mcp-server", "--transport", "stdio",
-               "--config", "configs/local.yaml"],
-      "cwd": "/path/to/bait_mcp"
-    }
-  }
-}
+```python
+from eaa_core.tool.mcp_client import MCPTool
+
+bait = MCPTool({"mcpServers": {"bait": {
+    "command": "/path/to/env/bin/bait-mcp-server",
+    "args": ["--transport", "stdio", "--zmq-control-addr", "tcp://localhost:60615"],
+}}})
+ACTUATING = {"set_device", "run_plan", "add_plan", "start_queue", "stop_queue", "load_plans"}
+for spec in bait.exposed_tools:
+    spec.require_approval = spec.name in ACTUATING
+
+task_manager.register_tools(bait)  # set approvals *before* registering
 ```
 
-If bait_mcp is installed into an env already on `PATH` (`pip install -e .`), drop the
-`uv run` wrapper: `"command": "bait-mcp-server"` with the same `args` tail.
+EAA copies each tool's approval setting when the tool is registered, so the loop
+must run before `register_tools`.
+
+## Migrating from a clone with `configs/local.yaml`
+
+Before 0.2.0, sites cloned this repo and edited `configs/local.yaml` inside it. That
+file is no longer tracked, so **`git pull` deletes it**. If your client still
+passes `--config .../configs/local.yaml`, bait_mcp will then fail to start. Do
+these steps in order:
+
+1. **Move the settings into your client config first.** Turn each value in
+   `local.yaml` into a flag: `qserver.zmq_control_addr` becomes
+   `--zmq-control-addr`, `qserver.user` becomes `--user`, `qserver.user_group`
+   becomes `--user-group`, and `mcp.transport` becomes `--transport`. For example,
+   a `local.yaml` with `transport: stdio` and `user: usaxs` becomes:
+
+   ```json
+   "bait": {"command": "/path/to/env/bin/bait-mcp-server",
+            "args": ["--transport", "stdio", "--user", "usaxs"]}
+   ```
+
+2. **Install from the tag into the instrument env:**
+   `pip install "git+https://github.com/MDecarabas/bait_mcp@0.2.0"`. This replaces
+   an editable install from the clone.
+
+3. **Restart the client** and confirm the bait tools appear. After that the clone
+   is no longer needed.
 
 ## Tools
 
@@ -191,8 +280,10 @@ expose an `oregistry`. When they aren't met, tools return
 
 ## Configuration reference
 
-Config layering: `DEFAULT_CONFIG` (`config.py`) → YAML (`--config`) → CLI flags,
-per process.
+Config layering, per process: `DEFAULT_CONFIG` (`config.py`), then YAML
+(`--config`), then CLI flags. The YAML file is optional, because every setting a
+site normally changes has a flag. If you do use one, keep it **outside this repo**
+(`configs/example.yaml` is a template).
 
 | Key | Meaning | Default | CLI override |
 |---|---|---|---|
@@ -200,16 +291,18 @@ per process.
 | `mcp.host` | HTTP bind host (loopback by default; it can write/run) | `127.0.0.1` | `--mcp-host` / `--host` |
 | `mcp.port` | HTTP bind port | `8051` | `--mcp-port` / `--port` |
 | `mcp.path` | HTTP path | `/mcp` | `--mcp-path` / `--path` |
-| `qserver.zmq_control_addr` | RE Manager 0MQ control address | `tcp://localhost:60615` | — |
+| `qserver.zmq_control_addr` | RE Manager 0MQ control address | `tcp://localhost:60615` | `--zmq-control-addr` |
 | `qserver.timeout` | Seconds to await a task/function | `600` | — |
-| `qserver.user` | Identity bait_mcp presents | `bait_mcp` | — |
-| `qserver.user_group` | Permission group (must allow the functions/plans) | `primary` | — |
+| `qserver.user` | Identity bait_mcp presents | `bait_mcp` | `--user` |
+| `qserver.user_group` | Permission group (must allow the functions/plans) | `primary` | `--user-group` |
 | `launcher.shutdown_timeout_s` | Grace period before children are killed | `5.0` | — |
 
 ## Potential issues
 
 Device I/O returns `{"ok": false, "error": ...}` instead of raising, so problems show
-up as failed tool calls, not crashes. The common ones and how to clear them quickly:
+up as failed tool calls, not crashes. Run `bait-mcp-check` first: it detects the
+setup problems below and prints the fix for each. The common ones and how to clear
+them quickly:
 
 ### First device call during a running plan fails to inject
 
@@ -281,6 +374,25 @@ No bait_mcp restart is needed: `permissions reload` always bumps the queueserver
 The API equivalents are `RM.permissions_reload()` and
 `RM.permissions_reload(restore_plans_devices=True)`.
 
+### `list_devices` is empty even though the instrument loaded its devices
+
+**Symptom.** The environment opens and the startup log shows devices being added,
+but `list_devices` returns `[]` and `bait-mcp-check` reports 0 devices.
+
+**Cause.** BITS's `make_devices` adds devices to the `__main__` namespace. The
+queueserver only sees `__main__` when its worker runs in an IPython kernel, so with
+`use_ipython_kernel: false` its device list stays empty.
+
+**Fix.** Keep the BITS template's `worker: use_ipython_kernel: true` in
+`qserver/qs-config.yml` (the env needs `ipykernel`), then reopen the environment.
+
+### Pydantic "server/discover" errors in the server log when EAA connects
+
+Newer MCP clients, including the `fastmcp` that EAA uses, first try a newer
+protocol request (`server/discover`). bait_mcp's MCP SDK (pinned `<2.0`) rejects
+it, logs a block of pydantic validation errors to stderr, and the client falls back
+to the standard handshake. This is harmless: all tools are listed and work.
+
 ## Safety / HITL
 
 `set_device` and `run_plan` actuate immediately. There is **no** human-in-the-loop
@@ -319,3 +431,17 @@ true, to catch external motion. Don't — it does more harm than good:
   enforcement.
 
 The safe default is the operational model above, not a `.moving` check.
+
+## Development
+
+```bash
+git clone https://github.com/MDecarabas/bait_mcp && cd bait_mcp
+uv sync                    # or, inside a conda env: pip install -e .
+PYTHONPATH=src python -m pytest tests/ -q    # unit tests (mocked REManagerAPI)
+python -m ruff check src/bait_mcp tests      # lint
+```
+
+**Releasing.** Bump `version` in `pyproject.toml` and `__version__` in
+`src/bait_mcp/__init__.py`, run `uv lock`, commit, then tag the commit with the
+bare version (`git tag 0.2.0`, no `v` prefix) and push the tag. Users install by
+tag, so a release isn't available until its tag is on GitHub.

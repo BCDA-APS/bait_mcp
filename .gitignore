@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Editor swap files
+*.swp
+
+# Site-specific bait_mcp config: keep it outside this repo (or pass CLI flags
+# from your MCP client config). See README -> "Configuration".
+configs/local.yaml

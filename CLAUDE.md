@@ -26,6 +26,13 @@ whole server is an **MCP frontend + one 0MQ client**.
 - **Launcher** (`launcher.py`): now just cleans up stale servers and spawns the
   frontend, forwarding signals with a bounded shutdown. The frontend can also run
   standalone (`bait-mcp-server`).
+- **Diagnostics** (`check.py`, `bait-mcp-check`): checks reachability, environment
+  open, group visibility, idle state, and that `read_device`/`set_device` are
+  permitted and injected and `oregistry` exists. Each failure prints its fix. It
+  never moves hardware: it probes `read_device` with a device name that can't exist
+  and `set_device` with no arguments, and both fail inside the helper before any
+  device is touched. Failures are classified by matching tokens in the
+  queueserver's messages, the same approach as `_is_missing_function`.
 
 ### Requirements this places on the instrument
 
@@ -39,7 +46,11 @@ The instrument must still:
   this regardless of how a function was defined (verified: an unpermitted but
   injected function is refused); and
 - expose an `oregistry` in the worker namespace (the injected helpers use
-  `oregistry[name]`).
+  `oregistry[name]`); and
+- keep `use_ipython_kernel: true` in `qs-config.yml` (the BITS template default).
+  BITS `make_devices` puts devices in `__main__`, which the queueserver only sees
+  under the IPython kernel. Without it, `list_devices` is empty. This was observed
+  live with the apsbits demo instrument.
 
 Device I/O also requires the queueserver **environment to be open**. bait_mcp does
 not manage the queueserver lifecycle; if the env is closed, the call fails and the
@@ -66,7 +77,13 @@ helpers, same preconditions (env open, idle worker, plan name permitted).
 ## Configuration
 
 YAML config (`configs/example.yaml`) deep-merges over `DEFAULT_CONFIG` in
-`config.py`; CLI flags override YAML per process. Active sections:
+`config.py`; CLI flags override YAML per process. The YAML is optional:
+`--zmq-control-addr`/`--user`/`--user-group` (shared by all three entry points via
+`config.add_qserver_args`; the launcher forwards them) plus `--transport` cover
+what a site normally sets. So site settings live in each site's MCP client config,
+**never in this repo**. `configs/local.yaml` is gitignored, and users install
+from a git tag with pip into the instrument's conda env (README → "Install").
+Active sections:
 
 - `mcp` — `transport` (`streamable-http` default, or `stdio` for Claude Code / a
   harness; `--transport` overrides) and FastMCP HTTP `host`/`port`/`path`. `host`
@@ -84,7 +101,8 @@ YAML config (`configs/example.yaml`) deep-merges over `DEFAULT_CONFIG` in
 uv sync
 uv run bait-mcp --config configs/example.yaml        # launch the frontend (HTTP)
 uv run bait-mcp-server --config configs/example.yaml  # frontend only (standalone, HTTP)
-uv run bait-mcp-server --transport stdio --config configs/example.yaml  # stdio (Claude Code / harness)
+uv run bait-mcp-server --transport stdio --zmq-control-addr tcp://localhost:60615  # stdio, flags only
+uv run bait-mcp-check --zmq-control-addr tcp://localhost:60615 --device sim_motor  # diagnose an instrument
 ./scripts/kill_bait.sh                                # kill strays
 
 # In the shared conda env (has bluesky-queueserver-api etc.):
