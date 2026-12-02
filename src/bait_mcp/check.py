@@ -113,11 +113,11 @@ def run_checks(client: Any, *, addr: str, group: str, device: str | None = None)
             _report(True, f"{name} permitted for {group!r} and present in the worker")
         elif kind == "not_permitted":
             not_permitted.append(name)
-            all_ok = _report(False, f"{name} permitted for {group!r}")
+            all_ok = _report(False, f"{name} permitted for {group!r}") and all_ok
         elif kind == "missing":
-            all_ok = _report(False, f"{name} present in the worker", MISSING_FIX)
+            all_ok = _report(False, f"{name} present in the worker", MISSING_FIX) and all_ok
         else:
-            all_ok = _report(False, f"{name} probe: {result.get('error')}")
+            all_ok = _report(False, f"{name} probe: {result.get('error')}") and all_ok
     if not_permitted:
         names = "\n".join(f'        - "{n}"' for n in not_permitted)
         print(indent(PERMISSION_FIX.format(group=group, names=names, addr=addr), "       "))

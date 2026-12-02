@@ -1,3 +1,5 @@
+import pytest
+
 from bait_mcp import check
 
 NOT_ALLOWED = (
@@ -100,6 +102,27 @@ def test_missing_functions_point_to_apsbits(capsys):
     ok, out = run(client, capsys)
     assert not ok
     assert "Upgrade apsbits" in out and "init_instrument" in out
+
+
+@pytest.mark.parametrize("failing", ["read_device", "set_device"])
+@pytest.mark.parametrize("error", [
+    NOT_ALLOWED,
+    "Function '{}' is not found in the worker namespace",
+    "TimeoutError: {} timed out",
+])
+def test_one_failed_probe_fails_the_run(monkeypatch, capsys, failing, error):
+    # The other probe passes; it must not mask the failure in the exit status.
+    client = FakeClient()
+    broken = {"ok": False, "error": error.format(failing)}
+    if failing == "read_device":
+        client.read_probe = broken
+    else:
+        client.set_probe = broken
+    monkeypatch.setattr(check, "QServerClient", lambda config: client)
+    monkeypatch.setattr("sys.argv", ["bait-mcp-check"])
+    assert check.main() == 1
+    out = capsys.readouterr().out
+    assert f"[FAIL] {failing}" in out and "All checks passed." not in out
 
 
 def test_invalid_address_is_reported_not_raised(monkeypatch, capsys):
